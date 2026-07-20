@@ -335,6 +335,13 @@ VendorItemFilter.usableOnly = VendorItemFilter.usableOnly or false
 local overlayButtons = {}
 local overlayLabel = nil
 local overlayCurrencyLabel = nil
+-- Tracks whether WE hid MerchantMoneyFrame (only true for alt-currency
+-- vendors, via UpdateCurrencyDisplay below). Other code paths that want to
+-- "restore" it should only actually touch it if this is true — calling
+-- Show() on a native frame we never interfered with in the first place
+-- risks stepping on native behavior we don't control (e.g. a temporary
+-- "sold for X" animation that also wants to manage that same area).
+local moneyFrameHiddenByUs = false
 local nativePageText = nil
 local pagingHooked = false
 
@@ -489,7 +496,7 @@ local function EnsureOverlayButtons()
         -- background on their own.
         local cardBg = btn:CreateTexture(nil, "BACKGROUND")
         cardBg:SetAllPoints(btn)
-        cardBg:SetColorTexture(0.05, 0.05, 0.05, 0.9)
+        cardBg:SetColorTexture(0.04, 0.04, 0.04, 1)
         btn.cardBg = cardBg
 
         btn.slotBg = CreateRowPieceTexture(btn, slotPiece)
@@ -799,6 +806,61 @@ function VendorItemFilter:DetectVendorCurrency()
     end
 end
 
+-- Builds a simple sorted snapshot ("itemID,itemID,...") of everything this
+-- vendor currently sells, used to detect when its stock has actually
+-- changed between visits.
+local function BuildVendorSnapshot()
+    local ids = {}
+    local numItems = GetMerchantNumItems()
+    for idx = 1, numItems do
+        local link = GetMerchantItemLink(idx)
+        if link then
+            local id = link:match("item:(%d+)")
+            if id then ids[#ids+1] = id end
+        end
+    end
+    table.sort(ids)
+    return table.concat(ids, ",")
+end
+
+-- Compares this vendor's current stock against what we saw here last time
+-- and announces via chat if it's different — keyed by the NPC's own GUID
+-- (not name), so two different NPCs that happen to share a name (like
+-- Tiraxis in different cities) never get compared against each other.
+-- Only announces on a genuine change from a previously-recorded visit —
+-- the very first time we ever see a given NPC, there's nothing to compare
+-- against yet, so it just silently records the baseline.
+function VendorItemFilter:CheckVendorStockChange()
+    if not UnitGUID then return end
+    local npcGUID = UnitGUID("npc")
+    if not npcGUID then return end
+
+    VendorItemFilterDB = VendorItemFilterDB or {}
+    VendorItemFilterDB.vendorSnapshots = VendorItemFilterDB.vendorSnapshots or {}
+
+    local currentSnapshot = BuildVendorSnapshot()
+    local saved = VendorItemFilterDB.vendorSnapshots[npcGUID]
+
+    if saved and saved.snapshot and saved.snapshot ~= currentSnapshot then
+        local npcName = (UnitName and UnitName("npc")) or "This vendor"
+        local sinceText = ""
+        if saved.lastChanged then
+            local minsAgo = math.floor((time() - saved.lastChanged) / 60)
+            if minsAgo < 60 then
+                sinceText = string.format(" (was last seen changing %d min ago)", minsAgo)
+            else
+                sinceText = string.format(" (was last seen changing %.1f hr ago)", minsAgo / 60)
+            end
+        end
+        print("|cffffd200VendorItemFilter:|r "..npcName.."'s stock has changed since your last visit!"..sinceText)
+        VendorItemFilterDB.vendorSnapshots[npcGUID] = { snapshot = currentSnapshot, lastChanged = time() }
+    elseif not saved then
+        VendorItemFilterDB.vendorSnapshots[npcGUID] = { snapshot = currentSnapshot, lastChanged = time() }
+    end
+    -- If saved and unchanged, leave lastChanged as-is — it should reflect
+    -- the last time a real CHANGE was observed, not just the last visit.
+end
+
 -- Builds a native-style cost string for alt-currency items — e.g. "1100"
 -- followed by the currency's own icon, no text label, matching how the
 -- native window shows plain gold prices. Also returns the list of currency
@@ -863,9 +925,11 @@ local function UpdateCurrencyDisplay(currencyIDs)
     if holdingsText ~= "" then
         overlayCurrencyLabel:Show()
         if MerchantMoneyFrame then MerchantMoneyFrame:Hide() end
+        moneyFrameHiddenByUs = true
     else
         overlayCurrencyLabel:Hide()
-        if MerchantMoneyFrame then MerchantMoneyFrame:Show() end
+        if MerchantMoneyFrame and moneyFrameHiddenByUs then MerchantMoneyFrame:Show() end
+        moneyFrameHiddenByUs = false
     end
 end
 
@@ -1024,7 +1088,10 @@ function VendorItemFilter:ApplyFilter()
         for _, btn in ipairs(overlayButtons) do btn:Hide() end
         if overlayLabel then overlayLabel:Hide() end
         if overlayCurrencyLabel then overlayCurrencyLabel:Hide() end
-        if MerchantMoneyFrame then MerchantMoneyFrame:Show() end
+        if MerchantMoneyFrame and moneyFrameHiddenByUs then
+            MerchantMoneyFrame:Show()
+            moneyFrameHiddenByUs = false
+        end
         if VendorItemFilterDropdown then VendorItemFilterDropdown:Hide() end
         if VendorItemFilterSearchBox then VendorItemFilterSearchBox:Hide() end
         if VendorItemFilterAffordCheck then VendorItemFilterAffordCheck:Hide() end
@@ -1514,6 +1581,7 @@ f:SetScript("OnEvent", function(self,event)
         VendorItemFilter.usableOnly = LoadCheckboxState("usableOnly")
         if VendorItemFilterUsableCheck then VendorItemFilterUsableCheck:SetChecked(VendorItemFilter.usableOnly) end
         VendorItemFilter:DetectVendorCurrency()
+        VendorItemFilter:CheckVendorStockChange()
         VendorItemFilter:SetFilter("ALL")
         -- One extra automatic pass shortly after opening, in case the very
         -- first render had anything settle wrong (e.g. this vendor's items
